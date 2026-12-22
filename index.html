@@ -1,0 +1,173 @@
+<!doctype html>
+<!--
+  PROTOTYP – Wegwerf-Code, nicht für Produktion, nie nach main.
+  Frage: Gibt der Telekom-Client „Cloud PBX 2.0“ (Basis Cisco Webex) bei einem
+  eingehenden Anruf die Rufnummer an eine eigene Seitenleisten-App weiter?
+  Annahme: Webex Embedded Apps SDK, Ereignis „sidebar:callStateChanged“
+  (Felder laut SDK-Referenz: ICall.state, ICall.callType, ICall.remoteParticipants[].callerID/name).
+  Keine Daten werden gespeichert oder versendet; alles bleibt im Fenster.
+-->
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PROTOTYP Gioia – Anruf-Seitenleiste</title>
+<script src="https://unpkg.com/@webex/embedded-app-sdk@2.0.0-beta.1" defer></script>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 12px; font-size: 14px; background: #fafafa; color: #24263A; }
+  .banner { background: #ffe08a; padding: 6px 8px; border-radius: 6px; font-weight: 600; margin-bottom: 10px; }
+  h2 { font-size: 15px; margin: 14px 0 6px; }
+  .box { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 10px; }
+  .caller { font-size: 22px; font-weight: 700; word-break: break-all; }
+  .muted { color: #666; }
+  .ok { color: #137333; } .bad { color: #b3261e; }
+  pre { white-space: pre-wrap; word-break: break-all; font-size: 12px; margin: 0; }
+  .log-entry { border-top: 1px solid #eee; padding: 6px 0; }
+  button { margin: 4px 4px 0 0; padding: 6px 10px; border-radius: 6px; border: 1px solid #888; background: #fff; cursor: pointer; }
+  input { width: 100%; box-sizing: border-box; padding: 6px; margin-top: 4px; }
+</style>
+</head>
+<body>
+<div class="banner">PROTOTYP – Test, ob Anrufe hier ankommen. Keine echten Funktionen.</div>
+
+<h2>1. Verbindung zum Client</h2>
+<div class="box" id="status">Lade SDK …</div>
+
+<h2>2. Letzter Anruf</h2>
+<div class="box">
+  <div class="muted" id="call-state">Noch kein Anruf-Ereignis.</div>
+  <div class="caller" id="caller-number">–</div>
+  <div id="caller-name" class="muted"></div>
+  <div id="caller-normalized" class="muted"></div>
+  <div id="gioia-link"></div>
+</div>
+
+<h2>3. Gioia-Adresse (optional)</h2>
+<div class="box">
+  <label class="muted">Basis-Adresse, an die „/anruf?nummer=…“ angehängt wird (nur zur Anzeige eines Links):
+    <input id="base-url" placeholder="https://… (leer lassen = kein Link)">
+  </label>
+</div>
+
+<h2>4. Alle Ereignisse (neueste oben)</h2>
+<div class="box">
+  <button id="copy">Protokoll kopieren</button>
+  <button id="clear">Leeren</button>
+  <div id="log"></div>
+</div>
+
+<script>
+  // Alles im Speicher; nichts wird gesendet oder gespeichert.
+  const state = { sdkLoaded: false, ready: false, listening: false, inWebex: false, events: [] };
+
+  const $ = (id) => document.getElementById(id);
+
+  function renderStatus(extra) {
+    const line = (label, ok) => `<div class="${ok ? "ok" : "bad"}">${ok ? "✔" : "✘"} ${label}</div>`;
+    $("status").innerHTML =
+      line("SDK geladen", state.sdkLoaded) +
+      line("Läuft im Webex/Cloud-PBX-Client (onReady)", state.ready) +
+      line("Hört auf Ereignisse (listen)", state.listening) +
+      (extra ? `<pre>${extra}</pre>` : "");
+  }
+
+  function log(kind, payload) {
+    const entry = { zeit: new Date().toLocaleTimeString("de-DE"), art: kind, daten: payload };
+    state.events.unshift(entry);
+    const div = document.createElement("div");
+    div.className = "log-entry";
+    div.innerHTML = `<div><b>${entry.zeit}</b> · ${kind}</div><pre>${escapeHtml(JSON.stringify(payload, null, 2))}</pre>`;
+    $("log").prepend(div);
+  }
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  }
+
+  // Grobe Normalisierung nur zur Anzeige: 0171… / 0049… / +49… → +49…
+  function normalize(raw) {
+    if (!raw) return "";
+    let n = String(raw).replace(/^(tel:|sip:)/i, "").split("@")[0].replace(/[^\d+]/g, "");
+    if (n.startsWith("00")) n = "+" + n.slice(2);
+    else if (n.startsWith("0")) n = "+49" + n.slice(1);
+    return n;
+  }
+
+  function showCall(call) {
+    const remote = (call && call.remoteParticipants && call.remoteParticipants[0]) || {};
+    $("call-state").textContent = `Zustand: ${call.state ?? "?"} · Richtung: ${call.callType ?? "?"} · id: ${call.id ?? "?"}`;
+    $("caller-number").textContent = remote.callerID ?? "(keine callerID übermittelt)";
+    $("caller-name").textContent = remote.name ? `Name laut Telefonanlage: ${remote.name}` : "";
+    const norm = normalize(remote.callerID);
+    $("caller-normalized").textContent = norm ? `Normalisiert: ${norm}` : "";
+    const base = $("base-url").value.trim().replace(/\/$/, "");
+    $("gioia-link").innerHTML = base && norm
+      ? `<a href="${escapeHtml(base)}/anruf?nummer=${encodeURIComponent(norm)}" target="_blank" rel="noopener">In Gioia öffnen</a>`
+      : "";
+  }
+
+  async function updateBadge(app, count) {
+    try {
+      const sidebar = await app.context.getSidebar();
+      await sidebar.showBadge({ badgeType: "count", count });
+    } catch (e) {
+      log("badge-fehler", String(e));
+    }
+  }
+
+  $("copy").onclick = () => navigator.clipboard.writeText(JSON.stringify(state.events, null, 2));
+  $("clear").onclick = () => { state.events = []; $("log").innerHTML = ""; };
+
+  window.addEventListener("load", () => {
+    state.sdkLoaded = !!(window.webex && window.webex.Application);
+    renderStatus();
+    if (!state.sdkLoaded) {
+      renderStatus("Das SDK wurde nicht geladen. Läuft die Seite ohne Internet oder blockiert ein Filter unpkg.com?");
+      return;
+    }
+    const app = new window.webex.Application({ logs: { logLevel: 1 } });
+    // Nach 8 Sekunden ohne onReady: vermutlich nicht im Webex-Client geöffnet.
+    const timeout = setTimeout(() => {
+      if (!state.ready) renderStatus("Kein onReady nach 8 s: Seite ist wohl im normalen Browser geöffnet, nicht in der Seitenleiste.");
+    }, 8000);
+
+    app.onReady().then(() => {
+      clearTimeout(timeout);
+      state.ready = true;
+      const info = {
+        sdkVersion: app.sdkVersion,
+        clientVersion: app.application && app.application.states && app.application.states.version,
+        deviceType: app.deviceType,
+        theme: app.theme,
+        viewState: app.application && app.application.states && app.application.states.viewState,
+        user: app.application && app.application.states && app.application.states.user
+          ? { id: app.application.states.user.id, orgId: app.application.states.user.orgId } : null,
+      };
+      log("onReady", info);
+      renderStatus(JSON.stringify(info, null, 2));
+      return app.listen();
+    }).then(() => {
+      if (!state.ready) return;
+      state.listening = true;
+      renderStatus();
+      app.on("sidebar:callStateChanged", (call) => {
+        log("sidebar:callStateChanged", call);
+        showCall(call);
+        if (call && call.state === "Started") updateBadge(app, 1);
+        if (call && (call.state === "Ended" || call.state === "Disconnected")) updateBadge(app, 0);
+      });
+      app.on("application:viewStateChanged", (v) => log("application:viewStateChanged", v));
+      app.on("application:themeChanged", (t) => log("application:themeChanged", t));
+      // Bereits laufende Anrufe abfragen, falls die Leiste erst während eines Anrufs öffnet.
+      app.context.getSidebar()
+        .then((s) => (s.getCalls ? s.getCalls() : null))
+        .then((calls) => calls && log("getCalls", calls))
+        .catch((e) => log("getSidebar/getCalls-fehler", String(e)));
+    }).catch((e) => {
+      log("fehler", String(e));
+      renderStatus(String(e));
+    });
+  });
+</script>
+</body>
+</html>
